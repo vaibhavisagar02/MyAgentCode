@@ -1,0 +1,580 @@
+"""LangChain / LangGraph adapter for UiPath governance.
+
+Provides governance for LangChain chains/agents and LangGraph compiled
+graphs. Uses LangChain's callback system for deep hooks (model / tool
+events) plus a thin proxy that ensures the callback is wired into
+``invoke`` / ``ainvoke`` / ``stream`` / ``astream``.
+
+This adapter intercepts:
+
+- ``on_llm_start`` / ``on_chat_model_start`` / ``on_llm_end`` → BEFORE_MODEL / AFTER_MODEL
+- ``on_tool_start`` / ``on_tool_end``                         → TOOL_CALL / AFTER_TOOL
+
+Chain-level boundaries (BEFORE_AGENT / AFTER_AGENT) are intentionally
+*not* fired from here — they are owned by the runtime wrapper layer in
+``uipath-runtime`` (``GovernanceRuntime.execute`` / ``.stream``). The
+``GovernanceCallbackHandler`` sets ``ignore_chain = True`` so LangChain
+skips chain notifications entirely, avoiding duplicate boundary
+evaluations and silencing AttributeError noise for the absent methods.
+
+Contracts and the evaluator protocol come from ``uipath-core``; this
+package contributes only the LangChain-specific implementation and
+self-registers it with the global adapter registry when
+``uipath_langchain.governance`` is imported.
+
+Audit emission and enforcement (raising :class:`GovernanceBlockException`
+on DENY) are owned by the evaluator itself. This module just hooks the
+framework callbacks, extracts the data, and calls
+``evaluator.evaluate_*``; block exceptions propagate, everything else
+is logged and swallowed so a governance bug never breaks an agent run.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict
+from uuid import uuid4
+
+from uipath.core.adapters import BaseAdapter, EvaluatorProtocol, GovernedAgentBase
+from uipath.core.governance.exceptions import GovernanceBlockException
+
+logger = logging.getLogger(__name__)
+
+# Cap on the text blob passed to BEFORE_MODEL / AFTER_MODEL governance
+# evaluation. Sized to match the runtime side (see
+# ``_GOVERNANCE_TEXT_CAP`` in ``uipath.runtime.governance.wrapper``) so
+# scan-time budgets are consistent across hooks. A long conversation
+# history is governed at the LLM layer by scanning only the latest
+# message, not the full prompt — see
+# :meth:`GovernanceCallbackHandler._latest_message_input`. The same cap
+# bounds the AFTER_MODEL ``model_output`` blob so batched or runaway
+# responses can't blow scan budgets either.
+_BEFORE_MODEL_TEXT_CAP = 64000
+
+
+def _add_callback(
+    existing: Any, callback: "GovernanceCallbackHandler"
+) -> tuple[Any, bool]:
+    """Add ``callback`` to a LangChain callbacks container.
+
+    LangChain accepts callbacks as ``None``, a ``list`` of handlers, a
+    tuple/other iterable, or a ``BaseCallbackManager``. We don't want a
+    hard import on ``langchain_core`` here, so we duck-type:
+
+    - ``BaseCallbackManager`` exposes ``add_handler(handler, inherit)`` and
+      a ``handlers`` attribute; mutate it in place so any tracers /
+      handlers already attached to the manager are preserved.
+    - Lists are appended in place (callers may rely on identity).
+    - Anything else (``None``, tuple, generic iterable) is coerced to a
+      fresh list with the new callback appended.
+
+    Returns ``(container, replaced)`` — ``replaced`` indicates whether
+    the caller should rebind the attribute / config slot to the returned
+    container (True for the coerced cases, False when we mutated in
+    place).
+    """
+    if existing is None:
+        return [callback], True
+    if isinstance(existing, list):
+        if callback not in existing:
+            existing.append(callback)
+        return existing, False
+    # BaseCallbackManager: mutate the manager directly so attached
+    # tracers stay wired up.
+    if hasattr(existing, "add_handler") and hasattr(existing, "handlers"):
+        if callback not in (existing.handlers or []):
+            existing.add_handler(callback, inherit=True)
+        return existing, False
+    # Tuple or other iterable — copy to a list we can mutate.
+    try:
+        handlers = list(existing)
+    except TypeError:
+        handlers = []
+    if callback not in handlers:
+        handlers.append(callback)
+    return handlers, True
+
+
+class LangChainAdapter(BaseAdapter):
+    """Adapter for LangChain / LangGraph frameworks.
+
+    Detects and wraps LangChain chains, agents, and LangGraph
+    ``CompiledStateGraph`` instances with a governance callback handler.
+    """
+
+    @property
+    def name(self) -> str:
+        return "LangChain"
+
+    def can_handle(self, agent: Any) -> bool:
+        """Return True if this adapter knows how to hook into the agent."""
+        # LangGraph CompiledStateGraph
+        try:
+            from langgraph.graph.state import CompiledStateGraph
+
+            if isinstance(agent, CompiledStateGraph):
+                return True
+        except ImportError:
+            pass
+
+        # LangChain Runnable
+        try:
+            from langchain_core.runnables import Runnable
+
+            if isinstance(agent, Runnable):
+                return True
+        except ImportError:
+            pass
+
+        # Duck-typed fallback: anything with invoke + ainvoke that isn't
+        # claimed by another framework adapter (caller-side ordering also
+        # ensures more specific adapters resolve first).
+        if hasattr(agent, "invoke") and hasattr(agent, "ainvoke"):
+            module = getattr(type(agent), "__module__", "")
+            if any(
+                fw in module
+                for fw in ("autogen", "crewai", "llama_index", "pydantic_ai")
+            ):
+                return False
+            return True
+
+        return False
+
+    def attach(
+        self,
+        agent: Any,
+        agent_id: str,
+        session_id: str,
+        evaluator: EvaluatorProtocol,
+    ) -> "GovernedLangChainAgent":
+        """Attach governance to a LangChain / LangGraph agent."""
+        callback = GovernanceCallbackHandler(
+            evaluator=evaluator,
+            agent_name=agent_id,
+            session_id=session_id,
+        )
+        self._inject_callback(agent, callback)
+        return GovernedLangChainAgent(
+            agent=agent,
+            adapter=self,
+            agent_id=agent_id,
+            session_id=session_id,
+            evaluator=evaluator,
+            callback=callback,
+        )
+
+    def _inject_callback(
+        self, agent: Any, callback: "GovernanceCallbackHandler"
+    ) -> None:
+        """Inject the governance callback into the agent's callback chain."""
+        if hasattr(agent, "callbacks"):
+            container, replaced = _add_callback(
+                getattr(agent, "callbacks", None), callback
+            )
+            if replaced:
+                agent.callbacks = container
+            logger.debug("Injected governance callback via agent.callbacks")
+            return
+
+        if hasattr(agent, "config"):
+            config = agent.config or {}
+            container, replaced = _add_callback(config.get("callbacks"), callback)
+            if replaced:
+                config["callbacks"] = container
+            agent.config = config
+            logger.debug("Injected governance callback via agent.config")
+            return
+
+        logger.warning(
+            "Could not inject governance callback into %s — agent has neither "
+            "'callbacks' nor 'config' surface; deep hooks will not fire",
+            type(agent).__name__,
+        )
+
+
+class GovernedLangChainAgent(GovernedAgentBase):
+    """LangChain / LangGraph agent wrapped with governance.
+
+    The callback handler does the actual rule evaluation; this proxy
+    ensures the handler is present on every ``invoke`` / ``ainvoke`` /
+    ``stream`` / ``astream`` call's config.
+    """
+
+    def __init__(
+        self,
+        agent: Any,
+        adapter: LangChainAdapter,
+        agent_id: str,
+        session_id: str,
+        evaluator: EvaluatorProtocol,
+        callback: "GovernanceCallbackHandler",
+    ) -> None:
+        super().__init__(agent, adapter, agent_id, session_id, evaluator)
+        self._callback = callback
+
+    def invoke(self, input_data: Any, config: Any = None, **kwargs: Any) -> Any:
+        config = self._ensure_callback_config(config)
+        return self._agent.invoke(input_data, config=config, **kwargs)
+
+    async def ainvoke(self, input_data: Any, config: Any = None, **kwargs: Any) -> Any:
+        config = self._ensure_callback_config(config)
+        return await self._agent.ainvoke(input_data, config=config, **kwargs)
+
+    def stream(self, input_data: Any, config: Any = None, **kwargs: Any) -> Any:
+        config = self._ensure_callback_config(config)
+        yield from self._agent.stream(input_data, config=config, **kwargs)
+
+    async def astream(self, input_data: Any, config: Any = None, **kwargs: Any) -> Any:
+        config = self._ensure_callback_config(config)
+        async for chunk in self._agent.astream(input_data, config=config, **kwargs):
+            yield chunk
+
+    def _ensure_callback_config(self, config: Any) -> Dict[str, Any]:
+        """Ensure the governance callback is on the config's callback list."""
+        if config is None:
+            config = {}
+        if isinstance(config, dict):
+            container, replaced = _add_callback(config.get("callbacks"), self._callback)
+            if replaced:
+                config["callbacks"] = container
+        return config
+
+
+class GovernanceCallbackHandler:
+    """LangChain callback handler that fires governance evaluation.
+
+    Implements the LangChain ``BaseCallbackHandler`` interface shape
+    structurally (no formal inheritance — keeps this package free of a
+    hard ``langchain_core`` import at module load).
+
+    The evaluator owns audit emission and DENY-raising. Each ``on_*``
+    callback only extracts the relevant payload and calls the matching
+    ``evaluate_*`` method; :class:`GovernanceBlockException` is allowed
+    to propagate, anything else is logged and swallowed.
+    """
+
+    # LangChain callback-handler descriptors:
+    run_inline: bool = True
+    raise_error: bool = False
+    ignore_llm: bool = False
+    # Chain-level events are owned by the runtime wrapper layer
+    # (BEFORE_AGENT / AFTER_AGENT fire from GovernanceRuntime.execute /
+    # .stream). Telling LangChain to skip chain callbacks here avoids
+    # duplicate boundary firings AND silences the AttributeError noise
+    # LangChain would otherwise log for every chain start/end now that
+    # we don't define the methods.
+    ignore_chain: bool = True
+    ignore_agent: bool = False
+    ignore_retriever: bool = True
+    ignore_retry: bool = True
+    ignore_chat_model: bool = False
+    ignore_custom_event: bool = True
+
+    def __init__(
+        self,
+        evaluator: EvaluatorProtocol,
+        agent_name: str,
+        session_id: str,
+    ) -> None:
+        self._evaluator = evaluator
+        self._agent_name = agent_name
+        self._session_id = session_id
+        self._trace_id = str(uuid4())
+        self._session_state: Dict[str, Any] = {"tool_calls": 0, "llm_calls": 0}
+        # Tool name lookup keyed by LangChain ``run_id`` so ``on_tool_end``
+        # can report the actual tool name to AFTER_TOOL evaluation.
+        self._tool_runs: Dict[str, str] = {}
+
+    # ----- LLM callbacks ---------------------------------------------------
+
+    def on_llm_start(
+        self,
+        serialized: Dict[str, Any],
+        prompts: list[str],
+        **kwargs: Any,
+    ) -> None:
+        """Evaluate BEFORE_MODEL rules at LLM start (non-chat completion)."""
+        try:
+            self._session_state["llm_calls"] = (
+                self._session_state.get("llm_calls", 0) + 1
+            )
+            # Take only the latest prompt. Re-scanning every prompt in a
+            # batched call would re-fire rules on prior turns' content
+            # that's still in the prompt for context.
+            model_input = (prompts[-1] if prompts else "")[:_BEFORE_MODEL_TEXT_CAP]
+            self._evaluator.evaluate_before_model(
+                model_input=model_input,
+                agent_name=self._agent_name,
+                runtime_id=self._session_id,
+                trace_id=self._trace_id,
+            )
+        except GovernanceBlockException:
+            raise
+        except Exception as e:
+            logger.warning("on_llm_start governance check failed (continuing): %s", e)
+
+    def on_chat_model_start(
+        self,
+        serialized: Dict[str, Any],
+        messages: list[list[Any]],
+        **kwargs: Any,
+    ) -> None:
+        """Evaluate BEFORE_MODEL rules for chat models.
+
+        Scans only the **latest message** in the prompt — not the full
+        chat history. The LLM still receives the entire history (this
+        callback doesn't mutate ``messages``), but the governance
+        evaluator focuses on the new content the agent is about to
+        respond to. Without this scoping, a violation in turn 3's user
+        message would keep re-firing on turns 4, 5, 6 ... because that
+        text stays in the prompt for context.
+
+        List-of-blocks content (multimodal, function-call, tool_use,
+        extended thinking) is walked via :meth:`_extract_block_text` so
+        dict-syntax noise from ``str(list)`` doesn't leak into the
+        regex-scanned blob.
+        """
+        try:
+            self._session_state["llm_calls"] = (
+                self._session_state.get("llm_calls", 0) + 1
+            )
+            model_input = self._latest_message_input(messages)
+            self._evaluator.evaluate_before_model(
+                model_input=model_input,
+                agent_name=self._agent_name,
+                runtime_id=self._session_id,
+                trace_id=self._trace_id,
+            )
+        except GovernanceBlockException:
+            raise
+        except Exception as e:
+            logger.warning(
+                "on_chat_model_start governance check failed (continuing): %s", e
+            )
+
+    @staticmethod
+    def _latest_message_input(messages: list[list[Any]]) -> str:
+        """Extract content from the most-recent message in the prompt.
+
+        ``messages`` is LangChain's nested shape ``list[list[BaseMessage]]``
+        — the outer list is for batched calls (rare); the inner list is
+        the full message stack for one call. We take the last entry of
+        the last inner list. For string content, that's used directly;
+        for list-of-blocks content, :meth:`_extract_block_text` pulls
+        the text / arguments / input / thinking fields cleanly.
+
+        Returns ``""`` (empty) when the message stack is empty or the
+        last message carries no extractable content.
+        """
+        if not messages:
+            return ""
+        last_batch = messages[-1]
+        if not last_batch:
+            return ""
+        last_msg = last_batch[-1]
+        # BaseMessage exposes ``.content``; dict-shaped messages
+        # (LangGraph state, raw OpenAI format) carry it under the same
+        # key.
+        content = getattr(last_msg, "content", None)
+        if content is None and isinstance(last_msg, dict):
+            content = last_msg.get("content")
+        if isinstance(content, str):
+            return content[:_BEFORE_MODEL_TEXT_CAP]
+        if isinstance(content, list):
+            parts: list[str] = []
+            remaining = _BEFORE_MODEL_TEXT_CAP
+            for block in content:
+                if remaining <= 0:
+                    break
+                if not isinstance(block, dict):
+                    continue
+                piece = GovernanceCallbackHandler._extract_block_text(block)
+                if piece:
+                    parts.append(piece)
+                    remaining -= len(piece) + 1
+            return "\n".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+        return ""
+
+    def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        """Evaluate AFTER_MODEL rules at LLM end.
+
+        Concatenates text from every generation. The result is capped at
+        ``_BEFORE_MODEL_TEXT_CAP`` to match the BEFORE_MODEL budget and
+        the runtime side's ``_GOVERNANCE_TEXT_CAP``, so batched calls or
+        a runaway single response can't blow scan budgets.
+        """
+        try:
+            parts: list[str] = []
+            remaining = _BEFORE_MODEL_TEXT_CAP
+            if hasattr(response, "generations"):
+                for gen_list in response.generations:
+                    for gen in gen_list:
+                        if remaining <= 0:
+                            break
+                        piece = self._extract_generation_text(gen)
+                        if piece:
+                            parts.append(piece)
+                            remaining -= len(piece)
+                    if remaining <= 0:
+                        break
+            model_output = "".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+            self._evaluator.evaluate_after_model(
+                model_output=model_output,
+                agent_name=self._agent_name,
+                runtime_id=self._session_id,
+                trace_id=self._trace_id,
+            )
+        except GovernanceBlockException:
+            raise
+        except Exception as e:
+            logger.warning("on_llm_end governance check failed (continuing): %s", e)
+
+    @staticmethod
+    def _extract_generation_text(gen: Any) -> str:
+        """Return the text payload of a LangChain ``Generation`` / ``ChatGeneration``.
+
+        ``Generation.text`` is set from ``message.content`` only when content
+        is a plain ``str``. For chat models whose content is a list of
+        content blocks (multimodal, tool calls, "submit final answer"
+        function calls, extended thinking) ``.text`` is ``""``. Fall back
+        to walking ``gen.message.content`` so the governance evaluator
+        sees the actual assistant text.
+        """
+        text = getattr(gen, "text", "") or ""
+        if text:
+            return text
+        message = getattr(gen, "message", None)
+        if message is None:
+            return ""
+        content = getattr(message, "content", None)
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                GovernanceCallbackHandler._extract_block_text(block)
+                for block in content
+                if isinstance(block, dict)
+            ]
+            return "\n".join(p for p in parts if p)
+        return ""
+
+    @staticmethod
+    def _extract_block_text(block: Dict[str, Any]) -> str:
+        """Return any governance-relevant text from a content block.
+
+        Covers the common block shapes across providers:
+
+        - ``{"type": "text", "text": "..."}`` — plain text block.
+        - ``{"type": "function_call", "arguments": "<json>"}`` — OpenAI
+          function call; ``arguments`` is JSON-encoded and routinely
+          carries the user-visible reply (e.g. ``end_execution(content=...)``
+          tools used as a "submit final answer" pattern).
+        - ``{"type": "tool_use", "input": {...}}`` — Anthropic tool use;
+          string values in ``input`` are the assistant's outgoing payload.
+        - ``{"type": "thinking", "thinking": "..."}`` — Claude extended
+          thinking (governance-relevant: hidden reasoning can also leak
+          commitments and PII).
+
+        Metadata-only keys (``id``, ``call_id``, ``name``, ``status``,
+        ``type``, ...) are excluded so the scanned text isn't padded with
+        opaque identifiers that could false-positive a rule.
+        """
+        parts: list[str] = []
+        text_value = block.get("text")
+        if isinstance(text_value, str):
+            parts.append(text_value)
+        arguments_value = block.get("arguments")
+        if isinstance(arguments_value, str):
+            parts.append(arguments_value)
+        thinking_value = block.get("thinking")
+        if isinstance(thinking_value, str):
+            parts.append(thinking_value)
+        input_value = block.get("input")
+        if isinstance(input_value, dict):
+            parts.extend(v for v in input_value.values() if isinstance(v, str))
+        return "\n".join(p for p in parts if p)
+
+    def on_llm_error(self, error: Exception, **kwargs: Any) -> None:
+        logger.warning("LLM error in governed session %s: %s", self._session_id, error)
+
+    # ----- Tool callbacks --------------------------------------------------
+
+    def on_tool_start(
+        self,
+        serialized: Dict[str, Any],
+        input_str: str,
+        *,
+        inputs: Dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Evaluate TOOL_CALL rules at tool start.
+
+        ``run_id → tool_name`` is recorded so ``on_tool_end`` /
+        ``on_tool_error`` can report the actual tool. If the evaluator
+        BLOCKS, the tool is aborted, ``on_tool_end`` will not fire, and
+        the mapping is dropped to keep ``_tool_runs`` from growing
+        unbounded across blocked turns.
+        """
+        run_id = kwargs.get("run_id")
+        run_id_str = str(run_id) if run_id is not None else None
+        try:
+            self._session_state["tool_calls"] = (
+                self._session_state.get("tool_calls", 0) + 1
+            )
+            tool_name = (serialized or {}).get("name", "unknown")
+            if run_id_str is not None:
+                self._tool_runs[run_id_str] = tool_name
+            tool_args = inputs or {"input": input_str}
+            self._evaluator.evaluate_tool_call(
+                tool_name=tool_name,
+                tool_args=tool_args,
+                agent_name=self._agent_name,
+                runtime_id=self._session_id,
+                trace_id=self._trace_id,
+                session_state=self._session_state,
+            )
+        except GovernanceBlockException:
+            # Tool will not run → no on_tool_end is coming. Drop the
+            # mapping so it does not accumulate across blocked turns.
+            if run_id_str is not None:
+                self._tool_runs.pop(run_id_str, None)
+            raise
+        except Exception as e:
+            logger.warning("on_tool_start governance check failed (continuing): %s", e)
+
+    def on_tool_end(self, output: Any, **kwargs: Any) -> None:
+        """Evaluate AFTER_TOOL rules at tool end."""
+        try:
+            run_id = kwargs.get("run_id")
+            tool_name = "unknown"
+            if run_id is not None:
+                tool_name = self._tool_runs.pop(str(run_id), "unknown")
+            tool_result = str(output) if output is not None else ""
+            self._evaluator.evaluate_after_tool(
+                tool_name=tool_name,
+                tool_result=tool_result,
+                agent_name=self._agent_name,
+                runtime_id=self._session_id,
+                trace_id=self._trace_id,
+            )
+        except GovernanceBlockException:
+            raise
+        except Exception as e:
+            logger.warning("on_tool_end governance check failed (continuing): %s", e)
+
+    def on_tool_error(self, error: Exception, **kwargs: Any) -> None:
+        # Tool errored out — on_tool_end will not fire. Pop the mapping
+        # so a session with many failing tool calls does not leak.
+        run_id = kwargs.get("run_id")
+        if run_id is not None:
+            self._tool_runs.pop(str(run_id), None)
+        logger.warning("Tool error in governed session %s: %s", self._session_id, error)
+
+    # Chain-level callbacks (on_chain_start / on_chain_end / on_chain_error)
+    # are intentionally NOT implemented here. The runtime wrapper
+    # (``GovernanceRuntime.execute`` / ``GovernanceRuntime.stream`` in
+    # ``uipath-runtime``) owns BEFORE_AGENT / AFTER_AGENT — firing them
+    # here too would duplicate every boundary evaluation. The
+    # ``ignore_chain = True`` class-level descriptor above tells
+    # LangChain to skip chain notifications entirely so we don't get
+    # AttributeError warnings for the absent methods.

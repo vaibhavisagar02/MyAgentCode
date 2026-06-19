@@ -6,9 +6,9 @@ readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
     "uipath>=2.10.79, <2.11.0",
-    "uipath-core>=0.5.17, <0.6.0",
+    "uipath-core>=0.5.18, <0.6.0",
     "uipath-platform>=0.1.61, <0.2.0",
-    "uipath-runtime>=0.11.0, <0.12.0",
+    "uipath-runtime>=0.11.0.dev1001180449,<0.11.0.dev1001190000",
     "langgraph>=1.1.8, <2.0.0",
     "langchain-core>=1.2.11, <2.0.0",
     "langgraph-checkpoint-sqlite>=3.0.3, <4.0.0",
@@ -62,6 +62,9 @@ register = "uipath_langchain.middlewares:register_middleware"
 
 [project.entry-points."uipath.runtime.factories"]
 langgraph = "uipath_langchain.runtime:register_runtime_factory"
+
+[project.entry-points."uipath.governance.adapters"]
+langchain = "uipath_langchain.governance:register_governance_adapter"
 
 [project.urls]
 Homepage = "https://uipath.com"
@@ -154,6 +157,16 @@ exclude_lines = [
 
 [tool.uv]
 exclude-newer = "2 days"
+# uipath-runtime is pinned to a dev pre-release served from testpypi.
+# uipath==2.10.79 transitively pins uipath-runtime>=0.11.0,<0.12.0,
+# which excludes pre-releases (PEP 440: 0.11.0.dev* sorts below 0.11.0),
+# so we need both the prerelease allowance and an explicit override to
+# bypass the umbrella's stable-only constraint.
+prerelease = "allow"
+override-dependencies = ["uipath-runtime>=0.11.0.dev1001180449,<0.11.0.dev1001190000"]
+
+[tool.uv.sources]
+uipath-runtime = { index = "testpypi" }
 
 [tool.uv.exclude-newer-package]
 uipath = false
