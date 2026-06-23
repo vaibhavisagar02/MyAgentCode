@@ -11,16 +11,16 @@ This adapter intercepts:
 - ``on_tool_start`` / ``on_tool_end``                         → TOOL_CALL / AFTER_TOOL
 
 Chain-level boundaries (BEFORE_AGENT / AFTER_AGENT) are intentionally
-*not* fired from here — they are owned by the runtime wrapper layer in
-``uipath-runtime`` (``GovernanceRuntime.execute`` / ``.stream``). The
-``GovernanceCallbackHandler`` sets ``ignore_chain = True`` so LangChain
-skips chain notifications entirely, avoiding duplicate boundary
-evaluations and silencing AttributeError noise for the absent methods.
+*not* fired from here — they are owned by the governance host that drives
+the agent. The ``GovernanceCallbackHandler`` sets ``ignore_chain = True``
+so LangChain skips chain notifications entirely, avoiding duplicate
+boundary evaluations and silencing AttributeError noise for the absent
+methods.
 
 Contracts and the evaluator protocol come from ``uipath-core``; this
-package contributes only the LangChain-specific implementation and
-self-registers it with the global adapter registry when
-``uipath_langchain.governance`` is imported.
+package contributes only the LangChain-specific implementation. The
+adapter is exposed through the ``uipath.governance.adapters`` entry point
+and registered via the governance adapter discovery path.
 
 Audit emission and enforcement (raising :class:`GovernanceBlockException`
 on DENY) are owned by the evaluator itself. This module just hooks the
@@ -41,11 +41,9 @@ from uipath.core.governance.exceptions import GovernanceBlockException
 logger = logging.getLogger(__name__)
 
 # Cap on the text blob passed to BEFORE_MODEL / AFTER_MODEL governance
-# evaluation. Sized to match the runtime side (see
-# ``_GOVERNANCE_TEXT_CAP`` in ``uipath.runtime.governance.wrapper``) so
-# scan-time budgets are consistent across hooks. A long conversation
-# history is governed at the LLM layer by scanning only the latest
-# message, not the full prompt — see
+# evaluation, keeping scan-time budgets bounded across hooks. A long
+# conversation history is governed at the LLM layer by scanning only the
+# latest message, not the full prompt — see
 # :meth:`GovernanceCallbackHandler._latest_message_input`. The same cap
 # bounds the AFTER_MODEL ``model_output`` blob so batched or runaway
 # responses can't blow scan budgets either.
@@ -126,18 +124,10 @@ class LangChainAdapter(BaseAdapter):
         except ImportError:
             pass
 
-        # Duck-typed fallback: anything with invoke + ainvoke that isn't
-        # claimed by another framework adapter (caller-side ordering also
-        # ensures more specific adapters resolve first).
-        if hasattr(agent, "invoke") and hasattr(agent, "ainvoke"):
-            module = getattr(type(agent), "__module__", "")
-            if any(
-                fw in module
-                for fw in ("autogen", "crewai", "llama_index", "pydantic_ai")
-            ):
-                return False
-            return True
-
+        # Only LangChain/LangGraph objects are claimed. No duck-typed
+        # fallback: matching on generic ``invoke`` / ``ainvoke`` would let
+        # this adapter attach to other frameworks that share those method
+        # names.
         return False
 
     def attach(
@@ -257,12 +247,11 @@ class GovernanceCallbackHandler:
     run_inline: bool = True
     raise_error: bool = False
     ignore_llm: bool = False
-    # Chain-level events are owned by the runtime wrapper layer
-    # (BEFORE_AGENT / AFTER_AGENT fire from GovernanceRuntime.execute /
-    # .stream). Telling LangChain to skip chain callbacks here avoids
-    # duplicate boundary firings AND silences the AttributeError noise
-    # LangChain would otherwise log for every chain start/end now that
-    # we don't define the methods.
+    # Chain-level events (BEFORE_AGENT / AFTER_AGENT) are owned by the
+    # governance host, not this handler. Telling LangChain to skip chain
+    # callbacks here avoids duplicate boundary firings AND silences the
+    # AttributeError noise LangChain would otherwise log for every chain
+    # start/end now that we don't define the methods.
     ignore_chain: bool = True
     ignore_agent: bool = False
     ignore_retriever: bool = True
@@ -399,9 +388,8 @@ class GovernanceCallbackHandler:
         """Evaluate AFTER_MODEL rules at LLM end.
 
         Concatenates text from every generation. The result is capped at
-        ``_BEFORE_MODEL_TEXT_CAP`` to match the BEFORE_MODEL budget and
-        the runtime side's ``_GOVERNANCE_TEXT_CAP``, so batched calls or
-        a runaway single response can't blow scan budgets.
+        ``_BEFORE_MODEL_TEXT_CAP`` to match the BEFORE_MODEL budget, so
+        batched calls or a runaway single response can't blow scan budgets.
         """
         try:
             parts: list[str] = []
@@ -571,10 +559,8 @@ class GovernanceCallbackHandler:
         logger.warning("Tool error in governed session %s: %s", self._session_id, error)
 
     # Chain-level callbacks (on_chain_start / on_chain_end / on_chain_error)
-    # are intentionally NOT implemented here. The runtime wrapper
-    # (``GovernanceRuntime.execute`` / ``GovernanceRuntime.stream`` in
-    # ``uipath-runtime``) owns BEFORE_AGENT / AFTER_AGENT — firing them
-    # here too would duplicate every boundary evaluation. The
-    # ``ignore_chain = True`` class-level descriptor above tells
-    # LangChain to skip chain notifications entirely so we don't get
-    # AttributeError warnings for the absent methods.
+    # are intentionally NOT implemented here. The governance host owns
+    # BEFORE_AGENT / AFTER_AGENT — firing them here too would duplicate
+    # every boundary evaluation. The ``ignore_chain = True`` class-level
+    # descriptor above tells LangChain to skip chain notifications entirely
+    # so we don't get AttributeError warnings for the absent methods.

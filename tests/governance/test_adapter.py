@@ -64,9 +64,11 @@ class TestCanHandle:
         runnable = RunnableLambda(lambda x: x)
         assert adapter.can_handle(runnable) is True
 
-    def test_returns_true_for_duck_typed_invoke_ainvoke(
+    def test_returns_false_for_duck_typed_invoke_ainvoke(
         self, adapter: LangChainAdapter
     ) -> None:
+        # A non-LangChain object that merely exposes invoke/ainvoke must
+        # NOT be claimed — the adapter only handles LangChain/LangGraph.
         class Duck:
             def invoke(self, x):
                 return x
@@ -74,13 +76,13 @@ class TestCanHandle:
             async def ainvoke(self, x):
                 return x
 
-        assert adapter.can_handle(Duck()) is True
+        assert adapter.can_handle(Duck()) is False
 
     @pytest.mark.parametrize(
         "module_name",
         ["autogen.foo", "crewai.agent", "llama_index.core", "pydantic_ai.bar"],
     )
-    def test_returns_false_for_excluded_frameworks(
+    def test_returns_false_for_other_frameworks(
         self, adapter: LangChainAdapter, module_name: str
     ) -> None:
         class Foreign:
@@ -118,6 +120,7 @@ class TestCanHandle:
     def test_handles_langchain_core_import_failure(
         self, monkeypatch: pytest.MonkeyPatch, adapter: LangChainAdapter
     ) -> None:
+        # With both framework imports unavailable, nothing can be claimed.
         monkeypatch.setitem(sys.modules, "langgraph.graph.state", None)
         monkeypatch.setitem(sys.modules, "langchain_core.runnables", None)
 
@@ -128,7 +131,7 @@ class TestCanHandle:
             async def ainvoke(self, x):
                 return x
 
-        assert adapter.can_handle(Duck()) is True
+        assert adapter.can_handle(Duck()) is False
 
 
 class TestAttach:
