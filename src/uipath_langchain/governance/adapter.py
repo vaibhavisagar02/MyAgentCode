@@ -278,11 +278,15 @@ class GovernanceCallbackHandler:
 
     def on_llm_start(
         self,
-        serialized: Dict[str, Any],
+        _serialized: Dict[str, Any],
         prompts: list[str],
         **kwargs: Any,
     ) -> None:
-        """Evaluate BEFORE_MODEL rules at LLM start (non-chat completion)."""
+        """Evaluate BEFORE_MODEL rules at LLM start (non-chat completion).
+
+        ``_serialized`` is part of LangChain's callback signature but unused
+        here.
+        """
         try:
             self._session_state["llm_calls"] = (
                 self._session_state.get("llm_calls", 0) + 1
@@ -304,7 +308,7 @@ class GovernanceCallbackHandler:
 
     def on_chat_model_start(
         self,
-        serialized: Dict[str, Any],
+        _serialized: Dict[str, Any],
         messages: list[list[Any]],
         **kwargs: Any,
     ) -> None:
@@ -370,19 +374,29 @@ class GovernanceCallbackHandler:
         if isinstance(content, str):
             return content[:_BEFORE_MODEL_TEXT_CAP]
         if isinstance(content, list):
-            parts: list[str] = []
-            remaining = _BEFORE_MODEL_TEXT_CAP
-            for block in content:
-                if remaining <= 0:
-                    break
-                if not isinstance(block, dict):
-                    continue
-                piece = GovernanceCallbackHandler._extract_block_text(block)
-                if piece:
-                    parts.append(piece)
-                    remaining -= len(piece) + 1
-            return "\n".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+            return GovernanceCallbackHandler._blocks_to_text(content)
         return ""
+
+    @staticmethod
+    def _blocks_to_text(content: list[Any]) -> str:
+        """Concatenate governance-relevant text from a list of content blocks.
+
+        Walks list-of-blocks message content (multimodal, function-call,
+        tool_use, extended thinking) via :meth:`_extract_block_text`,
+        capping the joined result at ``_BEFORE_MODEL_TEXT_CAP``.
+        """
+        parts: list[str] = []
+        remaining = _BEFORE_MODEL_TEXT_CAP
+        for block in content:
+            if remaining <= 0:
+                break
+            if not isinstance(block, dict):
+                continue
+            piece = GovernanceCallbackHandler._extract_block_text(block)
+            if piece:
+                parts.append(piece)
+                remaining -= len(piece) + 1
+        return "\n".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
         """Evaluate AFTER_MODEL rules at LLM end.
@@ -392,20 +406,7 @@ class GovernanceCallbackHandler:
         batched calls or a runaway single response can't blow scan budgets.
         """
         try:
-            parts: list[str] = []
-            remaining = _BEFORE_MODEL_TEXT_CAP
-            if hasattr(response, "generations"):
-                for gen_list in response.generations:
-                    for gen in gen_list:
-                        if remaining <= 0:
-                            break
-                        piece = self._extract_generation_text(gen)
-                        if piece:
-                            parts.append(piece)
-                            remaining -= len(piece)
-                    if remaining <= 0:
-                        break
-            model_output = "".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+            model_output = self._collect_generations_text(response)
             self._evaluator.evaluate_after_model(
                 model_output=model_output,
                 agent_name=self._agent_name,
@@ -416,6 +417,26 @@ class GovernanceCallbackHandler:
             raise
         except Exception as e:
             logger.warning("on_llm_end governance check failed (continuing): %s", e)
+
+    def _collect_generations_text(self, response: Any) -> str:
+        """Concatenate text across all generations, capped at the text budget.
+
+        Returns ``""`` when the response carries no ``generations``.
+        """
+        parts: list[str] = []
+        remaining = _BEFORE_MODEL_TEXT_CAP
+        if hasattr(response, "generations"):
+            for gen_list in response.generations:
+                for gen in gen_list:
+                    if remaining <= 0:
+                        break
+                    piece = self._extract_generation_text(gen)
+                    if piece:
+                        parts.append(piece)
+                        remaining -= len(piece)
+                if remaining <= 0:
+                    break
+        return "".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
 
     @staticmethod
     def _extract_generation_text(gen: Any) -> str:
