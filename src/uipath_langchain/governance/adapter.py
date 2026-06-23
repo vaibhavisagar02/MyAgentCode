@@ -32,7 +32,7 @@ is logged and swallowed so a governance bug never breaks an agent run.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 from uuid import uuid4
 
 from uipath.core.adapters import BaseAdapter, EvaluatorProtocol, GovernedAgentBase
@@ -385,18 +385,30 @@ class GovernanceCallbackHandler:
         tool_use, extended thinking) via :meth:`_extract_block_text`,
         capping the joined result at ``_BEFORE_MODEL_TEXT_CAP``.
         """
-        parts: list[str] = []
+        pieces = (
+            GovernanceCallbackHandler._extract_block_text(block)
+            for block in content
+            if isinstance(block, dict)
+        )
+        return GovernanceCallbackHandler._join_within_cap(pieces, "\n")
+
+    @staticmethod
+    def _join_within_cap(pieces: Iterable[str], sep: str) -> str:
+        """Join non-empty ``pieces`` with ``sep``, stopping at the text cap.
+
+        Shared accumulator for the model-input/output scan blobs: appends
+        pieces until ``_BEFORE_MODEL_TEXT_CAP`` characters are reached
+        (counting the separator), then caps the joined result.
+        """
+        out: list[str] = []
         remaining = _BEFORE_MODEL_TEXT_CAP
-        for block in content:
+        for piece in pieces:
             if remaining <= 0:
                 break
-            if not isinstance(block, dict):
-                continue
-            piece = GovernanceCallbackHandler._extract_block_text(block)
             if piece:
-                parts.append(piece)
-                remaining -= len(piece) + 1
-        return "\n".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+                out.append(piece)
+                remaining -= len(piece) + len(sep)
+        return sep.join(out)[:_BEFORE_MODEL_TEXT_CAP]
 
     def on_llm_end(self, response: Any, **kwargs: Any) -> None:
         """Evaluate AFTER_MODEL rules at LLM end.
@@ -423,20 +435,14 @@ class GovernanceCallbackHandler:
 
         Returns ``""`` when the response carries no ``generations``.
         """
-        parts: list[str] = []
-        remaining = _BEFORE_MODEL_TEXT_CAP
-        if hasattr(response, "generations"):
-            for gen_list in response.generations:
-                for gen in gen_list:
-                    if remaining <= 0:
-                        break
-                    piece = self._extract_generation_text(gen)
-                    if piece:
-                        parts.append(piece)
-                        remaining -= len(piece)
-                if remaining <= 0:
-                    break
-        return "".join(parts)[:_BEFORE_MODEL_TEXT_CAP]
+        if not hasattr(response, "generations"):
+            return ""
+        pieces = (
+            self._extract_generation_text(gen)
+            for gen_list in response.generations
+            for gen in gen_list
+        )
+        return self._join_within_cap(pieces, "")
 
     @staticmethod
     def _extract_generation_text(gen: Any) -> str:
