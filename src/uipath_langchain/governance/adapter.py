@@ -14,8 +14,7 @@ Chain-level boundaries (BEFORE_AGENT / AFTER_AGENT) are intentionally
 *not* fired from here — they are owned by the governance host that drives
 the agent. The ``GovernanceCallbackHandler`` sets ``ignore_chain = True``
 so LangChain skips chain notifications entirely, avoiding duplicate
-boundary evaluations and silencing AttributeError noise for the absent
-methods.
+boundary evaluations.
 
 Contracts and the evaluator protocol come from ``uipath-core``; this
 package contributes only the LangChain-specific implementation. The
@@ -124,10 +123,6 @@ class LangChainAdapter(BaseAdapter):
         except ImportError:
             pass
 
-        # Only LangChain/LangGraph objects are claimed. No duck-typed
-        # fallback: matching on generic ``invoke`` / ``ainvoke`` would let
-        # this adapter attach to other frameworks that share those method
-        # names.
         return False
 
     def attach(
@@ -248,10 +243,8 @@ class GovernanceCallbackHandler:
     raise_error: bool = False
     ignore_llm: bool = False
     # Chain-level events (BEFORE_AGENT / AFTER_AGENT) are owned by the
-    # governance host, not this handler. Telling LangChain to skip chain
-    # callbacks here avoids duplicate boundary firings AND silences the
-    # AttributeError noise LangChain would otherwise log for every chain
-    # start/end now that we don't define the methods.
+    # governance host, so this handler skips them to avoid duplicate
+    # boundary evaluations.
     ignore_chain: bool = True
     ignore_agent: bool = False
     ignore_retriever: bool = True
@@ -584,10 +577,3 @@ class GovernanceCallbackHandler:
         if run_id is not None:
             self._tool_runs.pop(str(run_id), None)
         logger.warning("Tool error in governed session %s: %s", self._session_id, error)
-
-    # Chain-level callbacks (on_chain_start / on_chain_end / on_chain_error)
-    # are intentionally NOT implemented here. The governance host owns
-    # BEFORE_AGENT / AFTER_AGENT — firing them here too would duplicate
-    # every boundary evaluation. The ``ignore_chain = True`` class-level
-    # descriptor above tells LangChain to skip chain notifications entirely
-    # so we don't get AttributeError warnings for the absent methods.
