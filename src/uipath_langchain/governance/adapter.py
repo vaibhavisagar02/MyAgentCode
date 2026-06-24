@@ -39,13 +39,8 @@ from uipath.core.governance.exceptions import GovernanceBlockException
 
 logger = logging.getLogger(__name__)
 
-# Cap on the text blob passed to BEFORE_MODEL / AFTER_MODEL governance
-# evaluation, keeping scan-time budgets bounded across hooks. A long
-# conversation history is governed at the LLM layer by scanning only the
-# latest message, not the full prompt — see
-# :meth:`GovernanceCallbackHandler._latest_message_input`. The same cap
-# bounds the AFTER_MODEL ``model_output`` blob so batched or runaway
-# responses can't blow scan budgets either.
+# Cap on the text scanned per model hook, so a long history / runaway
+# response can't blow scan-time budgets.
 _BEFORE_MODEL_TEXT_CAP = 64000
 
 
