@@ -63,6 +63,9 @@ register = "uipath_langchain.middlewares:register_middleware"
 [project.entry-points."uipath.runtime.factories"]
 langgraph = "uipath_langchain.runtime:register_runtime_factory"
 
+[project.entry-points."uipath.governance.adapters"]
+langchain = "uipath_langchain.governance:register_governance_adapter"
+
 [project.urls]
 Homepage = "https://uipath.com"
 Repository = "https://github.com/UiPath/uipath-langchain-python"
