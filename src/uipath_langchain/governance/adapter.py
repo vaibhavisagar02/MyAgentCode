@@ -77,7 +77,6 @@ def _add_callback(
         if callback not in (existing.handlers or []):
             existing.add_handler(callback, inherit=True)
         return existing, False
-    # Tuple or other iterable — copy to a list we can mutate.
     try:
         handlers = list(existing)
     except TypeError:
@@ -100,7 +99,6 @@ class LangChainAdapter(BaseAdapter):
 
     def can_handle(self, agent: Any) -> bool:
         """Return True if this adapter knows how to hook into the agent."""
-        # LangGraph CompiledStateGraph
         try:
             from langgraph.graph.state import CompiledStateGraph
 
@@ -109,7 +107,6 @@ class LangChainAdapter(BaseAdapter):
         except ImportError:
             pass
 
-        # LangChain Runnable
         try:
             from langchain_core.runnables import Runnable
 
