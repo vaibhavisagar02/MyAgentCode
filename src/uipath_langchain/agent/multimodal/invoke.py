@@ -12,7 +12,8 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.content import create_file_block, create_image_block
 
-from .types import MAX_FILE_SIZE_BYTES, FileInfo
+from ..exceptions.attachments import unsupported_attachment_error
+from .types import MAX_FILE_SIZE_BYTES, SUPPORTED_DOCUMENT_MIME_TYPES, FileInfo
 from .utils import (
     download_file_base64,
     is_image,
@@ -32,9 +33,9 @@ async def build_file_content_blocks_for(
     """Build LangChain content blocks for a single file attachment.
 
     Images become image blocks, TIFFs are split into per-page PNG blocks,
-    and every other MIME type — PDF, text, office documents, and any
-    arbitrary binary — is wrapped in a generic file block. Provider
-    compatibility for non-image formats is delegated to the LLM.
+    and supported document MIME types are wrapped in a generic file block.
+    A MIME type the model does not accept is rejected here as a USER error
+    instead of surfacing later as a bare ValueError during request conversion.
 
     Args:
         file_info: File URL, name, and MIME type.
@@ -46,12 +47,19 @@ async def build_file_content_blocks_for(
 
     Raises:
         ValueError: If the file exceeds the size limit for LLM payloads.
+        AgentRuntimeError: If the attachment's MIME type is unsupported.
     """
     if is_tiff(file_info.mime_type):
         try:
             return await stream_tiff_to_content_blocks(file_info.url, max_size=max_size)
         except ValueError as exc:
             raise ValueError(f"File '{file_info.name}': {exc}") from exc
+
+    mime_type = file_info.mime_type or "application/octet-stream"
+    if not is_image(file_info.mime_type) and (
+        mime_type.lower() not in SUPPORTED_DOCUMENT_MIME_TYPES
+    ):
+        raise unsupported_attachment_error(mime_type, file_info.name)
 
     try:
         base64_file = await download_file_base64(file_info.url, max_size=max_size)
@@ -61,7 +69,6 @@ async def build_file_content_blocks_for(
     if is_image(file_info.mime_type):
         return [create_image_block(base64=base64_file, mime_type=file_info.mime_type)]
 
-    mime_type = file_info.mime_type or "application/octet-stream"
     return [
         create_file_block(
             base64=base64_file,
