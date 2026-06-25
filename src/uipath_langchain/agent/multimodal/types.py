@@ -16,6 +16,29 @@ TIFF_MIME_TYPES: set[str] = {
     "image/x-tiff",
 }
 
+# Non-image document/video MIME types the Bedrock Converse API accepts.
+# Mirrors langchain_aws MIME_TO_FORMAT (bedrock_converse.py); anything outside
+# this set is rejected locally during message conversion with a bare ValueError.
+SUPPORTED_DOCUMENT_MIME_TYPES: set[str] = {
+    "application/pdf",
+    "text/csv",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "text/html",
+    "text/plain",
+    "text/markdown",
+    "video/x-matroska",
+    "video/quicktime",
+    "video/mp4",
+    "video/webm",
+    "video/x-flv",
+    "video/mpeg",
+    "video/x-ms-wmv",
+    "video/3gpp",
+}
+
 
 @dataclass
 class FileInfo:

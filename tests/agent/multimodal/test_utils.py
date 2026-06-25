@@ -7,7 +7,9 @@ import httpx
 import pytest
 from PIL import Image
 from pytest_httpx import HTTPXMock
+from uipath.runtime.errors import UiPathErrorCategory
 
+from uipath_langchain.agent.exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from uipath_langchain.agent.multimodal.invoke import build_file_content_blocks_for
 from uipath_langchain.agent.multimodal.types import MAX_FILE_SIZE_BYTES, FileInfo
 from uipath_langchain.agent.multimodal.utils import (
@@ -231,18 +233,32 @@ class TestBuildFileContentBlocksFor:
         assert blocks[0]["type"] == "file"
         assert blocks[0]["mime_type"] == "text/csv"
 
-    async def test_empty_mime_type_defaults_to_octet_stream(
-        self, httpx_mock: HTTPXMock
-    ) -> None:
-        content = b"raw bytes"
-        httpx_mock.add_response(url=FILE_URL, content=content)
+    async def test_unsupported_mime_type_raises_user_error(self) -> None:
+        """An attachment the model cannot read is rejected at the source as USER.
+
+        The check runs before any download, so no HTTP response is needed.
+        """
+        file_info = FileInfo(
+            url=FILE_URL, name="blob.bin", mime_type="application/octet-stream"
+        )
+
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
+
+        assert exc_info.value.error_info.category == UiPathErrorCategory.USER
+        assert exc_info.value.error_info.code == AgentRuntimeError.full_code(
+            AgentRuntimeErrorCode.FILE_ERROR
+        )
+        assert "blob.bin" in exc_info.value.error_info.detail
+
+    async def test_empty_mime_type_raises_user_error(self) -> None:
+        """An attachment with no MIME type cannot be read by the model."""
         file_info = FileInfo(url=FILE_URL, name="blob.bin", mime_type="")
 
-        blocks = await build_file_content_blocks_for(file_info)
+        with pytest.raises(AgentRuntimeError) as exc_info:
+            await build_file_content_blocks_for(file_info)
 
-        assert len(blocks) == 1
-        assert blocks[0]["type"] == "file"
-        assert blocks[0]["mime_type"] == "application/octet-stream"
+        assert exc_info.value.error_info.category == UiPathErrorCategory.USER
 
     async def test_error_includes_filename(self, httpx_mock: HTTPXMock) -> None:
         """ValueError from download includes the filename for debuggability."""
