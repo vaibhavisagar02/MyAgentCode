@@ -1,35 +1,23 @@
-"""Tests for the LangChain governance adapter."""
+"""Tests for the LangChain governance callback handler."""
 
 from __future__ import annotations
 
-import sys
 from types import SimpleNamespace
-from typing import Any, TypedDict
 from unittest.mock import MagicMock, patch
 
 import pytest
-from uipath.core.adapters import get_adapter_registry, reset_adapter_registry
+from langchain_core.callbacks import BaseCallbackHandler
 from uipath.core.governance.exceptions import GovernanceBlockException
 
-from uipath_langchain.governance import register_governance_adapter
-from uipath_langchain.governance.adapter import (
-    GovernanceCallbackHandler,
-    GovernedLangChainAgent,
-    LangChainAdapter,
-    _add_callback,
-)
+from uipath_langchain.governance import GovernanceCallbackHandler
+from uipath_langchain.governance.callbacks import _BEFORE_MODEL_TEXT_CAP
 
-LOGGER_PATH = "uipath_langchain.governance.adapter.logger"
+LOGGER_PATH = "uipath_langchain.governance.callbacks.logger"
 
 
 @pytest.fixture
 def evaluator() -> MagicMock:
     return MagicMock()
-
-
-@pytest.fixture
-def adapter() -> LangChainAdapter:
-    return LangChainAdapter()
 
 
 @pytest.fixture
@@ -41,324 +29,26 @@ def handler(evaluator: MagicMock) -> GovernanceCallbackHandler:
     )
 
 
-class TestCanHandle:
-    def test_returns_true_for_langgraph_compiled_state_graph(
-        self, adapter: LangChainAdapter
+class TestSubclassesBaseCallbackHandler:
+    def test_is_base_callback_handler(self, handler: GovernanceCallbackHandler) -> None:
+        # Closes governance-architecture-review §3.2: the handler must be
+        # a real LangChain BaseCallbackHandler so LangChain's dispatch /
+        # tracer wiring treats it natively.
+        assert isinstance(handler, BaseCallbackHandler)
+
+    def test_ignore_flags_override_parent_properties(
+        self, handler: GovernanceCallbackHandler
     ) -> None:
-        from langgraph.graph import StateGraph
-
-        class S(TypedDict):
-            v: int
-
-        graph = StateGraph(S)
-        graph.add_node("n", lambda s: s)
-        graph.set_entry_point("n")
-        compiled = graph.compile()
-        assert adapter.can_handle(compiled) is True
-
-    def test_returns_true_for_langchain_runnable(
-        self, adapter: LangChainAdapter
-    ) -> None:
-        from langchain_core.runnables import RunnableLambda
-
-        runnable = RunnableLambda(lambda x: x)
-        assert adapter.can_handle(runnable) is True
-
-    def test_returns_false_for_duck_typed_invoke_ainvoke(
-        self, adapter: LangChainAdapter
-    ) -> None:
-        # A non-LangChain object that merely exposes invoke/ainvoke must
-        # NOT be claimed — the adapter only handles LangChain/LangGraph.
-        class Duck:
-            def invoke(self, x):
-                return x
-
-            async def ainvoke(self, x):
-                return x
-
-        assert adapter.can_handle(Duck()) is False
-
-    @pytest.mark.parametrize(
-        "module_name",
-        ["autogen.foo", "crewai.agent", "llama_index.core", "pydantic_ai.bar"],
-    )
-    def test_returns_false_for_other_frameworks(
-        self, adapter: LangChainAdapter, module_name: str
-    ) -> None:
-        class Foreign:
-            def invoke(self, x):
-                return x
-
-            async def ainvoke(self, x):
-                return x
-
-        Foreign.__module__ = module_name
-        assert adapter.can_handle(Foreign()) is False
-
-    def test_returns_false_for_object_without_invoke(
-        self, adapter: LangChainAdapter
-    ) -> None:
-        assert adapter.can_handle(object()) is False
-
-    def test_returns_false_for_object_with_only_invoke(
-        self, adapter: LangChainAdapter
-    ) -> None:
-        class Half:
-            def invoke(self, x):
-                return x
-
-        assert adapter.can_handle(Half()) is False
-
-    def test_handles_langgraph_import_failure(
-        self, monkeypatch: pytest.MonkeyPatch, adapter: LangChainAdapter
-    ) -> None:
-        monkeypatch.setitem(sys.modules, "langgraph.graph.state", None)
-        from langchain_core.runnables import RunnableLambda
-
-        assert adapter.can_handle(RunnableLambda(lambda x: x)) is True
-
-    def test_handles_langchain_core_import_failure(
-        self, monkeypatch: pytest.MonkeyPatch, adapter: LangChainAdapter
-    ) -> None:
-        # With both framework imports unavailable, nothing can be claimed.
-        monkeypatch.setitem(sys.modules, "langgraph.graph.state", None)
-        monkeypatch.setitem(sys.modules, "langchain_core.runnables", None)
-
-        class Duck:
-            def invoke(self, x):
-                return x
-
-            async def ainvoke(self, x):
-                return x
-
-        assert adapter.can_handle(Duck()) is False
-
-
-class TestAttach:
-    def test_returns_governed_agent(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class Agent:
-            callbacks: list[Any] = []
-
-        a = Agent()
-        governed = adapter.attach(a, "agent-id", "session-id", evaluator)
-        assert isinstance(governed, GovernedLangChainAgent)
-        assert governed.unwrapped is a
-
-    def test_injects_callback_into_existing_callback_list(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        prior = object()
-
-        class Agent:
-            callbacks: list[Any] = [prior]
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert a.callbacks[0] is prior
-        assert a.callbacks[-1] is governed._callback
-
-    def test_replaces_non_list_callbacks_attribute(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        sentinel = object()
-
-        class Agent:
-            callbacks = sentinel  # truthy but not a list
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert isinstance(a.callbacks, list)
-        assert a.callbacks == [governed._callback]
-
-    def test_injects_into_empty_config(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class Agent:
-            config: dict[str, Any] = {}
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert a.config["callbacks"] == [governed._callback]
-
-    def test_injects_into_none_config(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class Agent:
-            config = None
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert isinstance(a.config, dict)
-        assert a.config["callbacks"] == [governed._callback]
-
-    def test_logs_warning_when_no_callback_surface(
-        self,
-        adapter: LangChainAdapter,
-        evaluator: MagicMock,
-    ) -> None:
-        class Bare:
-            pass
-
-        bare = Bare()
-        with patch(LOGGER_PATH) as mock_logger:
-            adapter.attach(bare, "id", "session", evaluator)
-        mock_logger.warning.assert_called_once()
-        assert "Could not inject" in mock_logger.warning.call_args.args[0]
-        assert not hasattr(bare, "callbacks")
-        assert not hasattr(bare, "config")
-
-    def test_callbacks_path_logs_debug(
-        self,
-        adapter: LangChainAdapter,
-        evaluator: MagicMock,
-    ) -> None:
-        class Agent:
-            callbacks: list[Any] = []
-
-        with patch(LOGGER_PATH) as mock_logger:
-            adapter.attach(Agent(), "id", "session", evaluator)
-        debug_msgs = [c.args[0] for c in mock_logger.debug.call_args_list]
-        assert any("agent.callbacks" in m for m in debug_msgs)
-
-    def test_config_path_logs_debug(
-        self,
-        adapter: LangChainAdapter,
-        evaluator: MagicMock,
-    ) -> None:
-        class Agent:
-            config: dict[str, Any] = {}
-
-        with patch(LOGGER_PATH) as mock_logger:
-            adapter.attach(Agent(), "id", "session", evaluator)
-        debug_msgs = [c.args[0] for c in mock_logger.debug.call_args_list]
-        assert any("agent.config" in m for m in debug_msgs)
-
-
-class TestAdapterMetadata:
-    def test_name(self, adapter: LangChainAdapter) -> None:
-        assert adapter.name == "LangChain"
-
-
-class TestGovernedLangChainAgent:
-    def _governed(
-        self, adapter: LangChainAdapter, evaluator: MagicMock, agent: object
-    ) -> GovernedLangChainAgent:
-        return adapter.attach(agent, "id", "session", evaluator)
-
-    def test_invoke_injects_callback_and_returns_result(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        captured: dict[str, Any] = {}
-
-        class Agent:
-            callbacks: list[Any] = []
-
-            def invoke(self, x, config=None, **kw):
-                captured["config"] = config
-                captured["x"] = x
-                return "out"
-
-        gov = self._governed(adapter, evaluator, Agent())
-        assert gov.invoke("in") == "out"
-        assert captured["x"] == "in"
-        assert gov._callback in captured["config"]["callbacks"]
-
-    async def test_ainvoke_injects_callback_and_returns_result(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        captured: dict[str, Any] = {}
-
-        class Agent:
-            callbacks: list[Any] = []
-
-            async def ainvoke(self, x, config=None, **kw):
-                captured["config"] = config
-                return "async-out"
-
-        gov = self._governed(adapter, evaluator, Agent())
-        assert await gov.ainvoke("in") == "async-out"
-        assert gov._callback in captured["config"]["callbacks"]
-
-    def test_stream_yields_chunks_with_callback(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        captured: dict[str, Any] = {}
-
-        class Agent:
-            callbacks: list[Any] = []
-
-            def stream(self, x, config=None, **kw):
-                captured["config"] = config
-                yield "a"
-                yield "b"
-
-        gov = self._governed(adapter, evaluator, Agent())
-        assert list(gov.stream("x")) == ["a", "b"]
-        assert gov._callback in captured["config"]["callbacks"]
-
-    async def test_astream_yields_chunks_with_callback(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        captured: dict[str, Any] = {}
-
-        class Agent:
-            callbacks: list[Any] = []
-
-            async def astream(self, x, config=None, **kw):
-                captured["config"] = config
-                yield "a"
-                yield "b"
-
-        gov = self._governed(adapter, evaluator, Agent())
-        chunks = [c async for c in gov.astream("x")]
-        assert chunks == ["a", "b"]
-        assert gov._callback in captured["config"]["callbacks"]
-
-    def test_ensure_callback_config_with_none(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        gov = self._governed(adapter, evaluator, SimpleNamespace(callbacks=[]))
-        result = gov._ensure_callback_config(None)
-        assert isinstance(result, dict)
-        assert result["callbacks"] == [gov._callback]
-
-    def test_ensure_callback_config_preserves_other_keys(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        gov = self._governed(adapter, evaluator, SimpleNamespace(callbacks=[]))
-        config = {"metadata": {"k": "v"}, "callbacks": []}
-        result = gov._ensure_callback_config(config)
-        assert result is config
-        assert result["metadata"] == {"k": "v"}
-        assert gov._callback in result["callbacks"]
-
-    def test_ensure_callback_config_is_idempotent(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        gov = self._governed(adapter, evaluator, SimpleNamespace(callbacks=[]))
-        first = gov._ensure_callback_config(None)
-        second = gov._ensure_callback_config(first)
-        assert second["callbacks"].count(gov._callback) == 1
-
-    def test_ensure_callback_config_passes_through_non_dict(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        gov = self._governed(adapter, evaluator, SimpleNamespace(callbacks=[]))
-        sentinel = ["not", "a", "dict"]
-        result = gov._ensure_callback_config(sentinel)
-        assert result is sentinel
-
-    def test_getattr_forwards_to_wrapped_agent(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class Agent:
-            callbacks: list[Any] = []
-            answer = 42
-
-        gov = self._governed(adapter, evaluator, Agent())
-        assert gov.answer == 42
+        # Chain notifications skipped — the governance host owns
+        # BEFORE_AGENT / AFTER_AGENT and would otherwise double-fire.
+        assert handler.ignore_chain is True
+        assert handler.ignore_retriever is True
+        assert handler.ignore_retry is True
+        assert handler.ignore_custom_event is True
+        # LLM / chat model / tool / agent events stay on.
+        assert handler.ignore_llm is False
+        assert handler.ignore_chat_model is False
+        assert handler.ignore_agent is False
 
 
 class TestCallbackHandlerLLM:
@@ -487,8 +177,6 @@ class TestCallbackHandlerLLM:
         self, handler: GovernanceCallbackHandler, evaluator: MagicMock
     ) -> None:
         """``model_input`` is bounded so a runaway prompt can't dominate scan time."""
-        from uipath_langchain.governance.adapter import _BEFORE_MODEL_TEXT_CAP
-
         huge = SimpleNamespace(content="x" * (_BEFORE_MODEL_TEXT_CAP + 1000))
         handler.on_chat_model_start({}, [[huge]])
         model_input = evaluator.evaluate_before_model.call_args.kwargs["model_input"]
@@ -498,8 +186,6 @@ class TestCallbackHandlerLLM:
         self, handler: GovernanceCallbackHandler, evaluator: MagicMock
     ) -> None:
         """The block walk exits early once the per-call cap is exhausted."""
-        from uipath_langchain.governance.adapter import _BEFORE_MODEL_TEXT_CAP
-
         first = "a" * _BEFORE_MODEL_TEXT_CAP  # consumes the entire budget
         latest = SimpleNamespace(
             content=[
@@ -574,8 +260,6 @@ class TestCallbackHandlerLLM:
         """A runaway / batched response is capped so the AFTER_MODEL
         scan budget matches BEFORE_MODEL and the runtime side's cap.
         """
-        from uipath_langchain.governance.adapter import _BEFORE_MODEL_TEXT_CAP
-
         # Many large generations across batched gen_lists.
         gen = SimpleNamespace(text="y" * 50_000, message=None)
         response = SimpleNamespace(generations=[[gen], [gen, gen]])
@@ -886,183 +570,3 @@ class TestCallbackHandlerInit:
         assert h._agent_name == "a"
         assert h._session_id == "s"
         assert h._trace_id  # uuid4 string
-
-
-class TestRegisterAdapter:
-    def setup_method(self, method) -> None:
-        reset_adapter_registry()
-
-    def teardown_method(self, method) -> None:
-        reset_adapter_registry()
-        register_governance_adapter()
-
-    def test_registers_adapter(self) -> None:
-        register_governance_adapter()
-        names = [a.name for a in get_adapter_registry().get_all()]
-        assert names.count("LangChain") == 1
-
-    def test_is_idempotent(self) -> None:
-        register_governance_adapter()
-        register_governance_adapter()
-        register_governance_adapter()
-        names = [a.name for a in get_adapter_registry().get_all()]
-        assert names.count("LangChain") == 1
-
-    def test_skips_when_adapter_with_same_name_already_present(self) -> None:
-        registry = get_adapter_registry()
-        # Drop anything the entry-point discovery may have added.
-        registry.clear()
-
-        class OtherLang(LangChainAdapter):
-            pass
-
-        registry.register(OtherLang())
-
-        register_governance_adapter()
-
-        names = [a.name for a in registry.get_all()]
-        assert names.count("LangChain") == 1
-        # The pre-existing instance was kept (not replaced).
-        assert isinstance(registry.get_all()[0], OtherLang)
-
-
-class TestAddCallback:
-    """Direct tests for the ``_add_callback`` shape-normalizer."""
-
-    def test_none_returns_new_list(self) -> None:
-        cb = object()
-        container, replaced = _add_callback(None, cb)  # type: ignore[arg-type]
-        assert container == [cb]
-        assert replaced is True
-
-    def test_list_is_mutated_in_place(self) -> None:
-        cb = object()
-        existing: list[Any] = []
-        container, replaced = _add_callback(existing, cb)  # type: ignore[arg-type]
-        assert container is existing
-        assert existing == [cb]
-        assert replaced is False
-
-    def test_list_is_idempotent(self) -> None:
-        cb = object()
-        existing: list[Any] = [cb]
-        container, replaced = _add_callback(existing, cb)  # type: ignore[arg-type]
-        assert existing.count(cb) == 1
-        assert replaced is False
-
-    def test_tuple_is_coerced_to_list(self) -> None:
-        prior = object()
-        cb = object()
-        container, replaced = _add_callback((prior,), cb)  # type: ignore[arg-type]
-        assert container == [prior, cb]
-        assert replaced is True
-
-    def test_base_callback_manager_is_mutated_in_place(self) -> None:
-        """A duck-typed callback manager keeps its identity and tracers."""
-
-        class FakeManager:
-            def __init__(self) -> None:
-                self.handlers: list[Any] = []
-                self.inherit_calls: list[bool] = []
-
-            def add_handler(self, handler: Any, inherit: bool) -> None:
-                self.handlers.append(handler)
-                self.inherit_calls.append(inherit)
-
-        manager = FakeManager()
-        prior = object()
-        manager.handlers.append(prior)
-
-        cb = object()
-        container, replaced = _add_callback(manager, cb)  # type: ignore[arg-type]
-        assert container is manager
-        assert replaced is False
-        assert manager.handlers == [prior, cb]
-        assert manager.inherit_calls == [True]
-
-    def test_base_callback_manager_is_idempotent(self) -> None:
-        class FakeManager:
-            def __init__(self) -> None:
-                self.handlers: list[Any] = []
-
-            def add_handler(self, handler: Any, inherit: bool) -> None:
-                self.handlers.append(handler)
-
-        cb = object()
-        manager = FakeManager()
-        manager.handlers.append(cb)
-        _add_callback(manager, cb)  # type: ignore[arg-type]
-        assert manager.handlers.count(cb) == 1
-
-    def test_non_iterable_falls_back_to_new_list(self) -> None:
-        cb = object()
-        container, replaced = _add_callback(object(), cb)  # type: ignore[arg-type]
-        assert container == [cb]
-        assert replaced is True
-
-
-class TestInjectCallbackShapes:
-    """End-to-end injection across the supported callback container shapes."""
-
-    def test_injects_into_tuple_callbacks_via_replacement(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        prior = object()
-
-        class Agent:
-            callbacks = (prior,)
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert isinstance(a.callbacks, list)
-        assert a.callbacks == [prior, governed._callback]
-
-    def test_injects_into_base_callback_manager_in_place(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class FakeManager:
-            def __init__(self) -> None:
-                self.handlers: list[Any] = []
-
-            def add_handler(self, handler: Any, inherit: bool) -> None:
-                self.handlers.append(handler)
-
-        manager = FakeManager()
-
-        class Agent:
-            callbacks = manager
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert a.callbacks is manager
-        assert manager.handlers == [governed._callback]
-
-    def test_injects_into_config_with_tuple_callbacks(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        prior = object()
-
-        class Agent:
-            config: dict[str, Any] = {"callbacks": (prior,)}
-
-        a = Agent()
-        governed = adapter.attach(a, "id", "session", evaluator)
-        assert a.config["callbacks"] == [prior, governed._callback]
-
-    def test_ensure_callback_config_with_base_callback_manager(
-        self, adapter: LangChainAdapter, evaluator: MagicMock
-    ) -> None:
-        class FakeManager:
-            def __init__(self) -> None:
-                self.handlers: list[Any] = []
-
-            def add_handler(self, handler: Any, inherit: bool) -> None:
-                self.handlers.append(handler)
-
-        manager = FakeManager()
-        gov = adapter.attach(SimpleNamespace(callbacks=[]), "id", "session", evaluator)
-        config = {"callbacks": manager}
-        result = gov._ensure_callback_config(config)
-        assert result is config
-        assert result["callbacks"] is manager
-        assert manager.handlers == [gov._callback]

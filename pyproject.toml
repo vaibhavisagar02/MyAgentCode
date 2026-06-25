@@ -6,7 +6,7 @@ readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 dependencies = [
     "uipath>=2.10.79, <2.12.0",
-    "uipath-core>=0.5.20, <0.6.0",
+    "uipath-core==0.5.23.dev1017616946",
     "uipath-platform>=0.1.71, <0.2.0",
     "uipath-runtime>=0.11.0, <0.12.0",
     "langgraph>=1.1.8, <2.0.0",
@@ -62,9 +62,6 @@ register = "uipath_langchain.middlewares:register_middleware"
 
 [project.entry-points."uipath.runtime.factories"]
 langgraph = "uipath_langchain.runtime:register_runtime_factory"
-
-[project.entry-points."uipath.governance.adapters"]
-langchain = "uipath_langchain.governance:register_governance_adapter"
 
 [project.urls]
 Homepage = "https://uipath.com"
@@ -172,3 +169,6 @@ name = "testpypi"
 url = "https://test.pypi.org/simple/"
 publish-url = "https://test.pypi.org/legacy/"
 explicit = true
+
+[tool.uv.sources]
+uipath-core = { index = "testpypi" }

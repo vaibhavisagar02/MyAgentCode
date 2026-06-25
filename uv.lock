@@ -4374,16 +4374,16 @@ wheels = [
 
 [[package]]
 name = "uipath-core"
-version = "0.5.20"
-source = { registry = "https://pypi.org/simple" }
+version = "0.5.23.dev1017616946"
+source = { registry = "https://test.pypi.org/simple/" }
 dependencies = [
     { name = "opentelemetry-instrumentation" },
     { name = "opentelemetry-sdk" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/93/da/011ced5af57363caf7ca6d263261fc4b64f19bf7f7b2a5e54132906a36a6/uipath_core-0.5.20.tar.gz", hash = "sha256:2a2430185522869b10c05273128c23a81fbb8c53ee5dd8686c8b5089ea270fa7", size = 132363, upload-time = "2026-06-19T12:01:37.545Z" }
+sdist = { url = "https://test-files.pythonhosted.org/packages/49/a7/5683de37c2e12168e1b9d0da80c17411e77ca6e600134de0e1584b36eab6/uipath_core-0.5.23.dev1017616946.tar.gz", hash = "sha256:46b36d45ea984d6ebce134e5ee171b615a4d6f53bff7a0aa2e9c26f0d87da117", size = 129588, upload-time = "2026-06-25T03:15:30.649Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/02/b518bb5569c9c35f4ed19a7f23c744c471352a1fa5233071dd75a4cc9324/uipath_core-0.5.20-py3-none-any.whl", hash = "sha256:2be116ec68d034348ea58fd541675863d73e96649f528648d533206b8c8853cc", size = 55005, upload-time = "2026-06-19T12:01:36.08Z" },
+    { url = "https://test-files.pythonhosted.org/packages/85/f9/f3e7bea29d70951167907171117fa4494abf64f9ccfd9b66d22b8604e7d6/uipath_core-0.5.23.dev1017616946-py3-none-any.whl", hash = "sha256:c988ee6b2ca2d7093f2cd7d46b7c9bb3bb504a09a0d76aa3c61d9ce1003dac16", size = 54265, upload-time = "2026-06-25T03:15:29.663Z" },
 ]
 
 [[package]]
@@ -4464,7 +4464,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
     { name = "uipath", specifier = ">=2.10.79,<2.12.0" },
-    { name = "uipath-core", specifier = ">=0.5.20,<0.6.0" },
+    { name = "uipath-core", specifier = "==0.5.23.dev1017616946", index = "https://test.pypi.org/simple/" },
     { name = "uipath-langchain-client", extras = ["all"], marker = "extra == 'all'", specifier = ">=1.14.0,<1.15.0" },
     { name = "uipath-langchain-client", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=1.14.0,<1.15.0" },
     { name = "uipath-langchain-client", extras = ["bedrock"], marker = "extra == 'bedrock'", specifier = ">=1.14.0,<1.15.0" },
