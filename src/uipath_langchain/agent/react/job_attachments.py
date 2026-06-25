@@ -6,9 +6,11 @@ from typing import Any, Sequence
 
 from jsonpath_ng import parse  # type: ignore[import-untyped]
 from langchain_core.messages import BaseMessage, HumanMessage
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from uipath.platform.attachments import Attachment
+from uipath.runtime.errors import UiPathErrorCategory
 
+from ..exceptions import AgentRuntimeError, AgentRuntimeErrorCode
 from .json_utils import extract_values_by_paths, get_json_paths_by_type
 
 
@@ -23,16 +25,34 @@ def get_job_attachments(
         data: The data object (dict or Pydantic model) to extract attachments from
 
     Returns:
-        List of Attachment objects
+        List of Attachment objects.
+
+    Raises:
+        AgentRuntimeError: If a tool-output attachment fails validation (e.g. its
+            ID is not a valid UUID). This is unrecoverable invalid data and is
+            surfaced as a SYSTEM failure rather than silently skipped.
     """
     job_attachment_paths = get_job_attachment_paths(schema)
     job_attachments = extract_values_by_paths(data, job_attachment_paths)
 
-    result = [
-        Attachment.model_validate(att, from_attributes=True)
-        for att in job_attachments
-        if att
-    ]
+    result = []
+    for att in job_attachments:
+        if not att:
+            continue
+        try:
+            result.append(Attachment.model_validate(att, from_attributes=True))
+        except ValidationError as e:
+            attachment_id = att.get("ID") if isinstance(att, dict) else None
+            raise AgentRuntimeError(
+                code=AgentRuntimeErrorCode.INVALID_ATTACHMENT_ID,
+                title="Invalid attachment id",
+                detail=(
+                    f"A tool returned a job attachment with id {attachment_id!r}, "
+                    f"which is not a valid UUID. The agent cannot proceed with an "
+                    f"invalid attachment."
+                ),
+                category=UiPathErrorCategory.SYSTEM,
+            ) from e
 
     return result
 
